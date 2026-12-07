@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """diarize_call.py — диаризация + транскрипция звонка ОДНИМ вызовом.
 
-Оборачивает проверенный пайплайн diarize.py -> extract_clips.py ->
-transcribe_all_segments.py (см. README.md — грабли и почему именно так) и добавляет
-последний шаг: склейку соседних реплик одного спикера и сборку читаемого .md
-с именами и таймкодами.
+Параллельно гонит diarize.py (pyannote: кто когда говорит) и rasshifrovat.sh
+(локальный whisper-cli: что сказано, с таймкодами .srt), затем для каждой реплики
+из .srt берёт спикера с максимальным пересечением по времени, склеивает соседние
+реплики одного спикера и собирает читаемый .md с именами и таймкодами.
+Spokenly не нужен (снят 19.11.2026).
 
 Usage:
   python3 diarize_call.py /path/to/call.m4a
@@ -14,10 +15,9 @@ Usage:
 HF_TOKEN — см. hf_token.py (~/.secrets/huggingface.key или $HF_TOKEN).
 """
 import argparse
-import json
 import os
 import shutil
-import socket
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,7 +25,7 @@ import tempfile
 from hf_token import load_hf_token, KEY_FILE
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SPOKENLY_PORT = 51089
+RASSHIFROVAT = os.path.expanduser("~/.claude/scripts/rasshifrovat.sh")
 MAX_MERGE_GAP = 6.0  # секунд — дольше этого не считаем "тот же спикер продолжил", даже если следующий отрезок с той же меткой
 
 
@@ -42,12 +42,42 @@ def run_step(cmd, step_name):
         raise StepError(step_name, result.returncode)
 
 
-def spokenly_reachable(timeout=1.5):
-    try:
-        with socket.create_connection(("127.0.0.1", SPOKENLY_PORT), timeout=timeout):
-            return True
-    except OSError:
-        return False
+def load_segments(path):
+    import json
+    with open(path) as f:
+        data = json.load(f)
+    return data["segments"] if isinstance(data, dict) else data
+
+
+def parse_srt(path):
+    """Реплики из .srt: список {start, end, text} в секундах."""
+    with open(path, encoding="utf-8") as f:
+        raw = f.read().strip()
+    def sec(t):
+        h, m, rest = t.split(":")
+        s_, ms = rest.split(",")
+        return int(h) * 3600 + int(m) * 60 + int(s_) + int(ms) / 1000
+    cues = []
+    for block in re.split(r"\n\n+", raw):
+        lines = block.split("\n")
+        if len(lines) < 3 or "-->" not in lines[1]:
+            continue
+        a, b = lines[1].split("-->")
+        cues.append({"start": sec(a.strip()), "end": sec(b.strip()), "text": " ".join(lines[2:]).strip()})
+    return cues
+
+
+def assign_speakers(cues, segments):
+    """Каждой реплике — спикер сегмента с максимальным пересечением по времени ('?' если нет)."""
+    out = []
+    for c in cues:
+        best, best_ov = "?", 0.0
+        for seg in segments:
+            ov = min(c["end"], seg["end"]) - max(c["start"], seg["start"])
+            if ov > best_ov:
+                best, best_ov = seg["speaker"], ov
+        out.append({**c, "speaker": best})
+    return out
 
 
 def parse_speakers(raw):
@@ -78,7 +108,7 @@ def merge_adjacent(transcribed, max_gap=MAX_MERGE_GAP):
     мержит повороты внутри diarize.py по паузе <1.2с, но соседние отрезки в
     итоговом списке всё равно остаются отдельными записями (см. README).
 
-    Отрезок без текста (Spokenly не распознала слов — короткий вдох/шум/бэкчаннел)
+    Отрезок без текста (whisper не распознал слов — короткий вдох/шум/бэкчаннел)
     в финальный .md не попадает — на реальном звонке таких десятки, и рендерить
     каждый отдельной строкой «нет текста» — шум, которого не было в одобренном
     варианте. Но если этот пустой отрезок принадлежит ДРУГОМУ спикеру, чем текущий
@@ -127,8 +157,8 @@ def render_markdown(audio_path, blocks, speaker_names):
     lines = [
         f"# Транскрипт звонка: {title}",
         "",
-        f"> Диаризация pyannote (speaker-diarization-community-1) + распознавание Spokenly "
-        f"по отрезкам отдельно. Спикеры: {names_line}. Первые 1-2 реплики звонка — зона "
+        f"> Диаризация pyannote (speaker-diarization-community-1) + локальный whisper "
+        f"(large-v3-turbo), реплики сопоставлены со спикерами по пересечению времени. Спикеры: {names_line}. Первые 1-2 реплики звонка — зона "
         f"риска, доверяй диаризации там чуть меньше, чем в середине разговора.",
         "",
     ]
@@ -144,8 +174,9 @@ def main():
     parser.add_argument("audio", help="Путь к аудио звонка (m4a/wav/...)")
     parser.add_argument("--speakers", default="", help='Имена: "SPEAKER_00=Алексей,SPEAKER_01=Клара"')
     parser.add_argument("--out", default=None, help="Куда писать итоговый .md (по умолчанию рядом с аудио)")
-    parser.add_argument("--work-dir", default=None, help="Папка для клипов (по умолчанию временная)")
-    parser.add_argument("--keep-work", action="store_true", help="Не удалять клипы после сборки")
+    parser.add_argument("--lang", default="ru", help="Язык речи для whisper (по умолчанию ru)")
+    parser.add_argument("--work-dir", default=None, help="Папка для промежуточных файлов whisper (по умолчанию временная)")
+    parser.add_argument("--keep-work", action="store_true", help="Не удалять промежуточные файлы после сборки")
     args = parser.parse_args()
 
     audio_path = os.path.abspath(args.audio)
@@ -159,13 +190,12 @@ def main():
         sys.exit(1)
 
     if not shutil.which("ffmpeg"):
-        print("[diarize_call] не найден ffmpeg (нужен diarize.py и extract_clips.py) — "
+        print("[diarize_call] не найден ffmpeg (нужен diarize.py и whisper) — "
               "brew install ffmpeg", file=sys.stderr)
         sys.exit(1)
 
-    if not spokenly_reachable():
-        print(f"[diarize_call] Spokenly не отвечает на localhost:{SPOKENLY_PORT} — "
-              "запусти приложение Spokenly и повтори.", file=sys.stderr)
+    if not os.path.exists(RASSHIFROVAT):
+        print(f"[diarize_call] нет {RASSHIFROVAT}", file=sys.stderr)
         sys.exit(1)
 
     speaker_names = parse_speakers(args.speakers)
@@ -178,22 +208,20 @@ def main():
     os.makedirs(work_dir, exist_ok=True)
 
     try:
-        print("[diarize_call] шаг 1/3: диаризация (pyannote)...", file=sys.stderr)
-        run_step([sys.executable, os.path.join(SCRIPT_DIR, "diarize.py"), audio_path], "diarize")
+        print("[diarize_call] диаризация (pyannote) и whisper параллельно...", file=sys.stderr)
         segments_json = os.path.splitext(audio_path)[0] + ".segments.json"
+        whisper_md = os.path.join(work_dir, "whisper.md")
+        whisper_srt = os.path.join(work_dir, "whisper.srt")
+        procs = [
+            ("diarize", subprocess.Popen([sys.executable, os.path.join(SCRIPT_DIR, "diarize.py"), audio_path])),
+            ("whisper", subprocess.Popen(["zsh", RASSHIFROVAT, audio_path, args.lang, whisper_md])),
+        ]
+        codes = [(name, p.wait()) for name, p in procs]
+        for name, code in codes:
+            if code != 0:
+                raise StepError(name, code)
 
-        print("[diarize_call] шаг 2/3: нарезка клипов...", file=sys.stderr)
-        run_step([sys.executable, os.path.join(SCRIPT_DIR, "extract_clips.py"), segments_json, work_dir],
-                  "extract_clips")
-        manifest_json = os.path.join(work_dir, "manifest.json")
-
-        print("[diarize_call] шаг 3/3: распознавание клипов через Spokenly...", file=sys.stderr)
-        transcribed_json = os.path.join(work_dir, "transcribed.json")
-        run_step([sys.executable, os.path.join(SCRIPT_DIR, "transcribe_all_segments.py"),
-                  manifest_json, transcribed_json], "transcribe")
-
-        with open(transcribed_json) as f:
-            transcribed = json.load(f)
+        transcribed = assign_speakers(parse_srt(whisper_srt), load_segments(segments_json))
         blocks = merge_adjacent(transcribed)
 
         actual_speakers = set(b["speaker"] for b in blocks)
